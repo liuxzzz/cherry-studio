@@ -1,0 +1,5 @@
+# Bilingual-pair consistency record (docs/dev/i18n/README.md).
+# After editing either side, update its counterpart and re-record with:
+#   pnpm docs:check-pairing --write .agents/notes/implemented/bug-fix/2026-12-27-openrouter-repair-schema.md
+2026-12-27-openrouter-repair-schema.md: 70415b1631a1cf96e123cdb90deed0e02b97b052
+2026-12-27-openrouter-repair-schema.zh.md: 07d11e97152a4b8a09fe58eb5c7a44952e5c66cd

@@ -12,6 +12,7 @@ const { createExecutor, generateText } = vi.hoisted(() => {
 
 vi.mock('@cherrystudio/ai-core', () => ({ createExecutor }))
 
+import { createMcpInputSchema } from '../mcpSchema'
 import { createAiRepair } from '../repair'
 
 const repair = createAiRepair({
@@ -72,6 +73,87 @@ describe('createAiRepair', () => {
     expect(params.prompt).toContain(KB_SEARCH_TOOL_NAME)
     // Structured-output mode is engaged via output
     expect(params.output).toBeDefined()
+  })
+
+  describe('repair response schema', () => {
+    const options = {
+      type: 'object',
+      propertyNames: { pattern: '^[a-z]+$' },
+      additionalProperties: { type: 'string' }
+    } as const
+    const schema: JSONSchema7 = {
+      type: 'object',
+      properties: { options, propertyNames: { type: 'string' } },
+      required: ['options'],
+      additionalProperties: false
+    }
+
+    async function repairOptions(providerId: 'openrouter' | 'openai', output: unknown, input: JSONSchema7 = schema) {
+      const repairCall = createAiRepair({ providerId, providerSettings: { apiKey: 'test' }, modelId: 'test-model' })
+      generateText.mockResolvedValue({ output })
+      const result = await repairCall({
+        system: undefined,
+        messages: [],
+        toolCall: makeToolCall('mcp_search', { options: { 'bad-key': 'x' } }),
+        tools: { mcp_search: { inputSchema: createMcpInputSchema(input) } },
+        inputSchema: async () => input,
+        error: inputErr
+      })
+      const format = await generateText.mock.calls[0][0].output.responseFormat
+      return { result, sent: format.schema }
+    }
+
+    it('omits the unsupported keyword on OpenRouter while keeping a field named propertyNames', async () => {
+      const valid = { options: { good: 'x' } }
+      const { result, sent } = await repairOptions('openrouter', valid)
+      expect(sent).toEqual({
+        ...schema,
+        properties: {
+          options: { type: 'object', additionalProperties: { type: 'string' } },
+          propertyNames: { type: 'string' }
+        }
+      })
+      expect(JSON.parse(result!.input)).toEqual(valid)
+      expect(options.propertyNames).toEqual({ pattern: '^[a-z]+$' })
+    })
+
+    it('visits array items and alternatives without rewriting literal defaults', async () => {
+      const literal = { propertyNames: 'keep' }
+      const nested: JSONSchema7 = {
+        type: 'object',
+        properties: { list: { type: 'array', items: { anyOf: [options, { type: 'null' }] } } },
+        required: ['list'],
+        default: literal
+      }
+      const { sent } = await repairOptions('openrouter', { list: [null] }, nested)
+      expect(sent.properties.list.items.anyOf).toEqual([
+        { type: 'object', additionalProperties: { type: 'string' } },
+        { type: 'null' }
+      ])
+      expect(sent.default).toEqual({ propertyNames: 'keep' })
+    })
+
+    it('still rejects invalid option names returned by OpenRouter', async () => {
+      const { result } = await repairOptions('openrouter', { options: { 'still-invalid': 'x' } })
+      expect(result).toBeNull()
+    })
+
+    it('preserves propertyNames for other providers', async () => {
+      const { sent } = await repairOptions('openai', { options: { good: 'x' } })
+      expect(sent).toEqual(schema)
+    })
+
+    it('preserves unrelated OpenRouter schemas', async () => {
+      const plain: JSONSchema7 = {
+        type: 'object',
+        properties: { query: { type: 'string' } },
+        required: ['query'],
+        additionalProperties: {}
+      }
+      const { sent, result } = await repairOptions('openrouter', { query: 'hello' }, plain)
+      expect(sent).toEqual(plain)
+      expect(JSON.parse(result!.input)).toEqual({ query: 'hello' })
+    })
   })
 
   it('re-parses a double-encoded original call without asking the model', async () => {

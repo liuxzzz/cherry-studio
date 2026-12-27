@@ -13,6 +13,7 @@ import { type AiPlugin, createExecutor } from '@cherrystudio/ai-core'
 import type { StringKeys } from '@cherrystudio/ai-core/provider'
 import { isGenUiToolName, repairGenUiInput } from '@cherrystudio/gen-ui-protocol'
 import { loggerService } from '@logger'
+import { SystemProviderIds } from '@shared/utils/systemProviderId'
 
 import type { AppProviderSettingsMap } from '../../../types'
 import { createMcpJsonSchemaValidator } from './mcpSchema'
@@ -34,6 +35,53 @@ export interface AiRepairContext<T extends AppProviderId = AppProviderId> {
   retryInvalidOutput?: boolean
   /** Reuse the request's usage middleware so repair is its own invocation. */
   getUsagePlugins?: () => AiPlugin[]
+}
+
+const SCHEMA_MAPS = new Set([
+  'properties',
+  'patternProperties',
+  'definitions',
+  '$defs',
+  'dependencies',
+  'dependentSchemas'
+])
+const SUBSCHEMAS = new Set([
+  'items',
+  'additionalItems',
+  'additionalProperties',
+  'contains',
+  'allOf',
+  'anyOf',
+  'oneOf',
+  'prefixItems',
+  'not',
+  'if',
+  'then',
+  'else',
+  'unevaluatedItems',
+  'unevaluatedProperties',
+  'contentSchema'
+])
+
+// OpenRouter may route repairs to NVIDIA, whose response grammar rejects propertyNames.
+// Visit schema positions only so user fields and literal values with that name survive.
+function openRouterRepairSchema(schema: JSONSchema7): JSONSchema7 {
+  function visit(value: unknown): unknown {
+    if (!value || typeof value !== 'object') return value
+    if (Array.isArray(value)) return value.map(visit)
+
+    const result: Record<string, unknown> = { ...value }
+    delete result.propertyNames
+    for (const [key, child] of Object.entries(result)) {
+      if (SCHEMA_MAPS.has(key) && child && typeof child === 'object') {
+        result[key] = Object.fromEntries(Object.entries(child).map(([name, entry]) => [name, visit(entry)]))
+      } else if (SUBSCHEMAS.has(key)) {
+        result[key] = visit(child)
+      }
+    }
+    return result
+  }
+  return visit(schema) as JSONSchema7
 }
 
 export function createAiRepair<T extends AppProviderId>(ctx: AiRepairContext<T>): ToolCallRepairFunction<ToolSet> {
@@ -135,13 +183,15 @@ export function createAiRepair<T extends AppProviderId>(ctx: AiRepairContext<T>)
         ctx.providerSettings,
         ctx.getUsagePlugins?.()
       )
+      const responseSchema =
+        ctx.providerId === SystemProviderIds.openrouter ? openRouterRepairSchema(schemaJson) : schemaJson
       const generated = await executor.generateText(
         {
           model: ctx.modelId,
           headers: ctx.headers,
           abortSignal: ctx.signal,
           prompt,
-          output: Output.object({ schema: jsonSchema(schemaJson) })
+          output: Output.object({ schema: jsonSchema(responseSchema) })
         },
         ctx.retryInvalidOutput
           ? (model) => createRetryableModel({ model, retries: [retryInvalidArguments] })
